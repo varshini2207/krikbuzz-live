@@ -1,0 +1,342 @@
+require("dotenv").config();
+const express = require("express");
+const http = require("http");
+const cors = require("cors");
+const mongoose = require("mongoose");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
+const { Server } = require("socket.io");
+const User = require("./models/User");
+const { authenticateToken, requireAdmin } = require("./middleware/auth");
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+const server = http.createServer(app);
+const io = new Server(server, {
+    cors: {
+        origin: "*",
+        methods: ["GET", "POST"]
+    }
+});
+
+const PORT = process.env.PORT || 5000;
+
+// 1. Ball Schema & Model
+const ballSchema = new mongoose.Schema({
+    matchId: { type: String, required: true },
+    seq: { type: Number, required: true, unique: true },
+    over: String,
+    runs: Number,
+    wicket: Boolean,
+    commentary: String,
+    timestamp: { type: Date, default: Date.now }
+});
+
+const Ball = mongoose.model("Ball", ballSchema);
+
+// 2. State Variables
+let sequence = 0;
+let matchStatus = "LIVE";
+let simulator = null;
+
+const matchScore = {
+    runs: 0,
+    wickets: 0,
+    legalBalls: 0
+};
+
+// 3. Simulator Functions (Step 21)
+const simulateBall = async () => {
+    try {
+        if (matchScore.wickets >= 10) {
+            matchStatus = "COMPLETED";
+            return;
+        }
+
+        sequence += 1;
+        matchScore.legalBalls += 1;
+
+        const outcomes = [0, 1, 2, 3, 4, 6, "W"];
+        const randomOutcome = outcomes[Math.floor(Math.random() * outcomes.length)];
+
+        let runs = 0;
+        let wicket = false;
+        let commentary = "";
+
+        if (randomOutcome === "W") {
+            wicket = true;
+            matchScore.wickets += 1;
+            commentary = "OUT! Clean bowled!";
+        } else {
+            runs = randomOutcome;
+            matchScore.runs += runs;
+            commentary = runs === 4 ? "FOUR! Cracked through covers!" :
+                         runs === 6 ? "SIX! Massive hit into the stands!" :
+                         `${runs} run(s) taken.`;
+        }
+
+        if (matchScore.wickets >= 10) {
+            matchStatus = "COMPLETED";
+        }
+
+        const overNumber = `${Math.floor((matchScore.legalBalls - 1) / 6)}.${((matchScore.legalBalls - 1) % 6) + 1}`;
+
+        const newBall = await Ball.create({
+            matchId: "demo",
+            seq: sequence,
+            over: overNumber,
+            runs,
+            wicket,
+            commentary
+        });
+
+        console.log(`Ball ${sequence}: ${overNumber} | Score: ${matchScore.runs}/${matchScore.wickets}`);
+
+        io.emit("ball_update", {
+            ball: newBall,
+            score: matchScore,
+            status: matchStatus
+        });
+    } catch (error) {
+        console.error("Error simulating ball:", error.message);
+    }
+};
+
+function startSimulator() {
+    if (simulator) {
+        return;
+    }
+
+    simulator = setInterval(async () => {
+        if (matchScore.wickets >= 10) {
+            clearInterval(simulator);
+            simulator = null;
+            matchStatus = "COMPLETED";
+
+            console.log("Simulator stopped. Innings completed.");
+            return;
+        }
+
+        await simulateBall();
+    }, 3000);
+}
+
+// 4. Authentication Routes
+app.post("/api/auth/signup", async (req, res) => {
+    try {
+        const { name, email, password } = req.body;
+
+        if (!name || !email || !password) {
+            return res.status(400).json({
+                message: "Name, email and password are required"
+            });
+        }
+
+        const existingUser = await User.findOne({ email });
+
+        if (existingUser) {
+            return res.status(409).json({
+                message: "Email already registered"
+            });
+        }
+
+        const hashedPassword = await bcrypt.hash(password, 10);
+
+        const user = await User.create({
+            name,
+            email,
+            password: hashedPassword,
+            role: "fan"
+        });
+
+        const token = jwt.sign(
+            { id: user._id, role: user.role },
+            process.env.JWT_SECRET,
+            { expiresIn: "1d" }
+        );
+
+        res.status(201).json({
+            token,
+            user: {
+                id: user._id,
+                name: user.name,
+                email: user.email,
+                role: user.role
+            }
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Signup failed"
+        });
+    }
+});
+
+app.post("/api/auth/login", async (req, res) => {
+    try {
+        const { email, password } = req.body;
+
+        const user = await User.findOne({ email });
+
+        if (!user) {
+            return res.status(401).json({
+                message: "Invalid email or password"
+            });
+        }
+
+        const passwordMatch = await bcrypt.compare(
+            password,
+            user.password
+        );
+
+        if (!passwordMatch) {
+            return res.status(401).json({
+                message: "Invalid email or password"
+            });
+        }
+
+        const token = jwt.sign(
+            { id: user._id, role: user.role },
+            process.env.JWT_SECRET,
+            { expiresIn: "1d" }
+        );
+
+        res.json({
+            token,
+            user: {
+                id: user._id,
+                name: user.name,
+                email: user.email,
+                role: user.role
+            }
+        });
+    } catch (error) {
+        res.status(500).json({
+            message: "Login failed"
+        });
+    }
+});
+
+// Step 20: Protected User Profile API
+app.get("/api/auth/me", authenticateToken, async (req, res) => {
+    try {
+        const user = await User.findById(req.user.id).select("-password");
+
+        if (!user) {
+            return res.status(404).json({
+                message: "User not found"
+            });
+        }
+
+        res.json({ user });
+    } catch (error) {
+        res.status(500).json({
+            message: "Failed to fetch user"
+        });
+    }
+});
+
+// 5. Match & Ball API Routes
+app.get("/api/matches", (req, res) => {
+    res.json([
+        {
+            id: "demo",
+            name: "India vs Australia",
+            status: matchStatus,
+            innings: 1,
+            runs: matchScore.runs,
+            wickets: matchScore.wickets,
+            overs: `${Math.floor(matchScore.legalBalls / 6)}.${matchScore.legalBalls % 6}`
+        }
+    ]);
+});
+
+app.get("/api/matches/:matchId/balls", async (req, res) => {
+    try {
+        const since = parseInt(req.query.since) || 0;
+        const balls = await Ball.find({
+            matchId: req.params.matchId,
+            seq: { $gt: since }
+        }).sort({ seq: 1 });
+
+        res.json(balls);
+    } catch (error) {
+        res.status(500).json({ error: error.message });
+    }
+});
+
+// Step 21: Admin-only Simulator API
+app.post(
+    "/api/matches/demo/simulate",
+    authenticateToken,
+    requireAdmin,
+    async (req, res) => {
+        if (matchStatus === "COMPLETED") {
+            return res.status(409).json({
+                message: "Innings already completed. Reset before simulating again."
+            });
+        }
+
+        startSimulator();
+
+        res.json({
+            message: "Simulator started",
+            status: matchStatus
+        });
+    }
+);
+
+// 6. Database Connection & State Recovery
+mongoose.connect(process.env.MONGO_URI)
+    .then(async () => {
+        console.log("MongoDB connected successfully");
+
+        const lastBall = await Ball.findOne({
+            matchId: "demo"
+        }).sort({ seq: -1 });
+
+        sequence = lastBall ? lastBall.seq : 0;
+        console.log(`Starting sequence from ${sequence}`);
+
+        const scoreData = await Ball.aggregate([
+            {
+                $match: {
+                    matchId: "demo"
+                }
+            },
+            {
+                $group: {
+                    _id: null,
+                    totalRuns: { $sum: "$runs" },
+                    totalWickets: {
+                        $sum: {
+                            $cond: ["$wicket", 1, 0]
+                        }
+                    },
+                    totalBalls: { $sum: 1 }
+                }
+            }
+        ]);
+
+        if (scoreData.length > 0) {
+            matchScore.runs = scoreData[0].totalRuns;
+            matchScore.wickets = scoreData[0].totalWickets;
+            matchScore.legalBalls = scoreData[0].totalBalls;
+
+            if (matchScore.wickets >= 10) {
+                matchStatus = "COMPLETED";
+            }
+        }
+
+        console.log("Previous score restored:", matchScore, "| Status:", matchStatus);
+
+        server.listen(PORT, () => {
+            console.log(`Krikbuzz backend running on port ${PORT}`);
+        });
+
+        startSimulator();
+    })
+    .catch((error) => {
+        console.error("MongoDB connection failed:", error.message);
+    });

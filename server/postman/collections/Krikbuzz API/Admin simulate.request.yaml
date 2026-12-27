@@ -1,0 +1,8 @@
+$kind: http-request
+method: POST
+url: '{{base_url}}/api/matches/demo/simulate'
+order: 3000
+auth:
+  type: bearer
+  credentials:
+    token: '{{token}}'
