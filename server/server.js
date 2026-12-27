@@ -619,16 +619,19 @@ app.post("/api/matches/:id/chat", authenticateToken, async (req, res) => {
         userTimestamps.push(now);
         chatRateMap.set(req.user.id, userTimestamps);
 
-        try {
+               try {
             const abusive = await isMessageAbusive(text.trim());
             if (abusive) {
                 return res.status(422).json({
                     error: "Message rejected by AI moderation policy"
                 });
             }
-        }         catch (error) {
-            console.warn("Moderation skipped:", error.message);
+        } catch (error) {
+            return res.status(503).json({
+                error: "AI moderation service unavailable"
+            });
         }
+
 
 
         const message = await ChatMessage.create({
