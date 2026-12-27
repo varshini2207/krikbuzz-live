@@ -474,7 +474,7 @@ app.post("/api/matches/:id/predictions", authenticateToken, async (req, res) => 
             return res.status(400).json({ error: "Invalid innings" });
         }
 
-        if (!Number.isInteger(over) || over < 0 || over >= 20) {
+        if (!Number.isInteger(over) || over < 0 ) {
             return res.status(400).json({ error: "Invalid over number" });
         }
 
